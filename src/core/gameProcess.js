@@ -1,7 +1,9 @@
 const { execFile } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 
+const WINDOWS_CLIENT_IMAGES = ['ArmaReforgerSteam.exe', 'ArmaReforger.exe'];
 const LINUX_CLIENT_IMAGES = ['armareforgersteam.exe', 'armareforger.exe', 'armareforgersteam', 'armareforger'];
 
 function processImageName(value) {
@@ -86,17 +88,59 @@ function windowsTaskListContains(output, imageName) {
   });
 }
 
+async function findWindowsClient(options) {
+  const query = args => execFileText('tasklist.exe', [...args, '/FO', 'CSV', '/NH'], { ...options, strict: true });
+  const first = await query(['/FI', 'IMAGENAME eq ArmaReforger*']);
+  if (!WINDOWS_CLIENT_IMAGES.some(image => windowsTaskListContains(first, image))) return null;
+
+  // The client can finish shutting down between clicking Play and applying
+  // the preset. Take a fresh snapshot including LAR itself for its session ID.
+  // A newly started client (different PID) must still block the operation.
+  await delay(options.confirmDelayMs ?? 350);
+  const snapshot = await query([]);
+  let launcherSession;
+  const clients = [];
+  for (const line of snapshot.split(/\r?\n/)) {
+    // Image name and session name can contain commas. Ignore the localized
+    // memory column and do not depend on a window title or a readable EXE path.
+    const row = /^"([^"]+)","(\d+)","[^"]*","(\d+)",/.exec(line.trim());
+    if (!row) {
+      if (WINDOWS_CLIENT_IMAGES.some(image => windowsTaskListContains(line, image))) {
+        throw processCheckError(new Error('Invalid Windows client process record'));
+      }
+      continue;
+    }
+    const pid = Number(row[2]);
+    const session = Number(row[3]);
+    if (pid === process.pid) launcherSession = session;
+    const image = WINDOWS_CLIENT_IMAGES.find(name => name.toLowerCase() === row[1].toLowerCase());
+    if (!image) continue;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff || !Number.isSafeInteger(session)) {
+      throw processCheckError(new Error('Invalid Windows process or session ID'));
+    }
+    clients.push({ image, pid, session });
+  }
+  if (!Number.isSafeInteger(launcherSession)) throw processCheckError(new Error('Missing launcher session'));
+  for (const client of clients) {
+    if (client.session !== launcherSession) continue;
+    try {
+      // Signal 0 checks existence without sending a signal. A protected game
+      // may deny access. Only an explicitly vanished PID proves it has exited.
+      (options.probePid || process.kill)(client.pid, 0);
+    } catch (error) {
+      if (error.code === 'ESRCH') continue;
+      if (error.code !== 'EPERM' && error.code !== 'EACCES') throw processCheckError(error);
+    }
+    return client;
+  }
+  return null;
+}
+
 async function isArmaReforgerRunning(platform = process.platform, options = {}) {
   if (platform === 'win32') {
-    const output = await execFileText('tasklist.exe', [
-      '/FI',
-      'IMAGENAME eq ArmaReforger*',
-      '/FO',
-      'CSV',
-      '/NH'
-    ], { ...options, strict: true });
-    return windowsTaskListContains(output, 'ArmaReforgerSteam.exe')
-      || windowsTaskListContains(output, 'ArmaReforger.exe');
+    const client = await findWindowsClient(options);
+    if (client) options.onDetected?.(client);
+    return Boolean(client);
   }
 
   if (platform === 'linux') {

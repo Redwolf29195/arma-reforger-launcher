@@ -131,6 +131,30 @@ test('Linux launch imports settings from the selected Proton profile before nati
   assert.equal(app.syncCalls[0].sourceProfileDirectories[0], protonProfiles[0]);
 });
 
+test('game:launch rechecks a closing client and only then changes the profile or starts Steam', async () => {
+  const { isArmaReforgerRunning } = require('../src/core/gameProcess');
+  const client = '"ArmaReforgerSteam.exe","724","Console","1","1 K"';
+  const launcher = '"LAR Launcher.exe","' + process.pid + '","Console","1","1 K"';
+  for (const active of [true, false]) {
+    const app = runtime();
+    const rows = [client, active ? launcher + '\n' + client : launcher];
+    app.context.isArmaReforgerRunning = (platform, options) => isArmaReforgerRunning(platform, {
+      ...options, confirmDelayMs: 0,
+      execFileImpl(_command, _args, _options, callback) { callback(null, rows.shift()); },
+      probePid(pid, signal) { assert.deepEqual([pid, signal], [724, 0]); }
+    });
+    const launching = app.invoke('game:launch', { mods: [MOD] });
+    if (active) {
+      await assert.rejects(launching, /gameAlreadyRunning \(ArmaReforgerSteam\.exe, PID 724\)/);
+      assert.deepEqual(app.events, []);
+    } else {
+      assert.equal((await launching).launched, true);
+      assert.deepEqual(app.events, ['profile', 'selection', 'steam']);
+    }
+    assert.equal(rows.length, 0);
+  }
+});
+
 const routes = [
   { name: 'normal game launch', start: app => app.invoke('game:launch', { mods: [MOD] }), expected: ['profile', 'selection', 'steam'] },
   {

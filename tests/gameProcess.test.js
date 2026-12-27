@@ -18,20 +18,77 @@ test('matches exact Windows process names from tasklist CSV output', () => {
   assert.equal(windowsTaskListContains('INFO: No tasks are running', 'steam.exe'), false);
 });
 
+const launcher = '"LAR Launcher.exe","' + process.pid + '","Console","1","10 K"';
+const client = '"ArmaReforgerSteam.exe","1234","Console","1","1,234 K"';
+function checkWindows(first, next, options = {}) {
+  const snapshots = [first, next];
+  return isArmaReforgerRunning('win32', {
+    confirmDelayMs: 0,
+    probePid: (_pid, signal) => assert.equal(signal, 0),
+    ...options,
+    execFileImpl(command, args, settings, callback) {
+      assert.equal(command, 'tasklist.exe');
+      assert.equal(settings.windowsHide, true);
+      assert.deepEqual(args, snapshots.length === 2
+        ? ['/FI', 'IMAGENAME eq ArmaReforger*', '/FO', 'CSV', '/NH']
+        : ['/FO', 'CSV', '/NH']);
+      const output = snapshots.shift();
+      assert.notEqual(output, undefined, 'unexpected extra process scan');
+      if (output instanceof Error) callback(output, '');
+      else callback(null, output);
+    }
+  });
+}
+
 test('detects both exact client image names and excludes dedicated servers and tools', async () => {
   for (const [image, running] of [
     ['ArmaReforgerSteam.exe', true], ['ArmaReforger.exe', true],
-    ['ArmaReforgerServer.exe', false], ['ArmaReforgerWorkbench.exe', false]
+    ['ArmaReforgerServer.exe', false], ['ArmaReforgerWorkbench.exe', false],
+    ['ArmaReforger_BE.exe', false], ['ArmaReforgerSteam.exe.bak', false]
   ]) {
-    assert.equal(await isArmaReforgerRunning('win32', {
-      execFileImpl(command, args, options, callback) {
-        assert.equal(command, 'tasklist.exe');
-        assert.equal(args[1], 'IMAGENAME eq ArmaReforger*');
-        assert.equal(options.windowsHide, true);
-        callback(null, `"${image}","1234","Console","1","1 K"`);
-      }
-    }), running, image);
+    const row = client.replace('ArmaReforgerSteam.exe', image);
+    assert.equal(await checkWindows(row, running ? row + '\r\n' + launcher : undefined), running, image);
   }
+  assert.equal(await checkWindows('INFO: No tasks are running'), false);
+});
+
+test('Windows discards stale, exited and other-session clients before changing a preset', async () => {
+  const neverProbe = () => assert.fail('must not probe unrelated PIDs');
+  assert.equal(await checkWindows(client, launcher, { probePid: neverProbe }), false);
+  const remote = client.replace('"Console","1"', '"RDP-Tcp#7","2"');
+  assert.equal(await checkWindows(remote, remote + '\n' + launcher, { probePid: neverProbe }), false);
+  assert.equal(await checkWindows(client, launcher + '\n' + client, {
+    probePid(pid, signal) {
+      assert.equal(pid, 1234);
+      assert.equal(signal, 0);
+      throw Object.assign(new Error('already gone'), { code: 'ESRCH' });
+    }
+  }), false);
+});
+
+test('a newly started or protected client still blocks and identifies the current PID', async () => {
+  for (const code of ['EPERM', 'EACCES']) {
+    const replacement = '"armareforger.exe","5432","Console","1","1,234 K"';
+    let detected;
+    assert.equal(await checkWindows(client, [launcher, client, replacement].join('\r\n'), {
+      probePid(pid, signal) {
+        assert.equal(signal, 0);
+        throw Object.assign(new Error('probe'), { code: pid === 1234 ? 'ESRCH' : code });
+      },
+      onDetected(record) { detected = record; }
+    }), true);
+    assert.deepEqual(detected, { image: 'ArmaReforger.exe', pid: 5432, session: 1 });
+  }
+});
+
+test('a failed or malformed second snapshot and unknown probe errors cannot unlock the profile', async () => {
+  for (const bad of [new Error('timeout'), '', client, launcher + '\n"ArmaReforger.exe","0","Console","1","1 K"',
+    launcher + '\n"ArmaReforgerSteam.exe","bad PID"']) {
+    await assert.rejects(checkWindows(client, bad), { code: 'GAME_PROCESS_CHECK_FAILED' });
+  }
+  await assert.rejects(checkWindows(client, launcher + '\n' + client, {
+    probePid() { throw new Error('unexpected'); }
+  }), { code: 'GAME_PROCESS_CHECK_FAILED' });
 });
 
 test('a failed process query is unknown state, never evidence that the game is closed', async () => {

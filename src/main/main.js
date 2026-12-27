@@ -1507,7 +1507,15 @@ function registerGameHandlers() {
     if (versionBlockers.length > 0 && !settings.allowVersionMismatch) {
       throw new Error(mainT('versionsMismatch', { names: versionBlockers.slice(0, 3).map((mod) => mod.name).join(', ') }));
     }
-    if (await isArmaReforgerRunning()) throw new Error(mainT('gameAlreadyRunning'));
+    let client;
+    if (await isArmaReforgerRunning(process.platform, {
+      confirmDelayMs: 1200,
+      onDetected: detected => { client = detected; }
+    })) {
+      const details = client ? ` (${client.image}, PID ${client.pid})` : '';
+      logger.info(`Game launch blocked by an active client${details}`);
+      throw new Error(mainT('gameAlreadyRunning') + details);
+    }
 
     await prepareGameProfile(settings);
     await fs.mkdir(settings.profileDirectory, { recursive: true });

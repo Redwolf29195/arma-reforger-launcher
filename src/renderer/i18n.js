@@ -1322,6 +1322,7 @@
   }
 
   const errorRules = [
+    [/^Не удалось проверить, запущена ли Arma Reforger\. Повторите попытку\.$/, 'Could not check whether Arma Reforger is running. Please try again.'],
     [/^Указанный путь не является файлом\.$/, 'The selected path is not a file.'],
     [/^JSON слишком большой: (\d+) МБ\.$/, 'JSON is too large: $1 MB.'],
     [/^JSON слишком большой\. Максимальный размер: 4 МБ\.$/, 'JSON is too large. Maximum size: 4 MB.'],
@@ -1369,7 +1370,7 @@
   ];
 
   function localizeError(message) {
-    const value = String(message || '');
+    const value = String(message || '').replace(/^Error invoking remote method '[^'\r\n]+':\s*(?:Error:\s*)?/, '');
     if (language === 'ru') return value;
     for (const [pattern, replacement] of errorRules) {
       if (pattern.test(value)) return value.replace(pattern, replacement);
